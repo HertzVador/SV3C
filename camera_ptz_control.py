@@ -112,6 +112,59 @@ def build_relative_move_body(profile_token, x=None, y=None, zoom=None):
     return build_soap_envelope(body)
 
 
+def build_continuous_move_body(profile_token, x=None, y=None, zoom=None):
+    if x is None and y is None and zoom is None:
+        raise ValueError("At least one of x, y, or zoom must be provided")
+
+    velocity_parts = []
+    if x is not None or y is not None:
+        x_str = "0" if x is None else str(x)
+        y_str = "0" if y is None else str(y)
+        velocity_parts.append(
+            f"<tt:PanTilt x=\"{x_str}\" y=\"{y_str}\"/>"
+        )
+    if zoom is not None:
+        velocity_parts.append(
+            f"<tt:Zoom x=\"{str(zoom)}\"/>"
+        )
+
+    body = (
+        "<trt:ContinuousMove xmlns:trt=\"http://www.onvif.org/ver10/ptz/wsdl\">"
+        f"<trt:ProfileToken>{profile_token}</trt:ProfileToken>"
+        "<trt:Velocity xmlns:tt=\"http://www.onvif.org/ver10/schema\">"
+        f"{''.join(velocity_parts)}"
+        "</trt:Velocity>"
+        "</trt:ContinuousMove>"
+    )
+    return build_soap_envelope(body)
+
+
+def build_stop_body(profile_token, pan_tilt=True, zoom=True):
+    stop_parts = []
+    if pan_tilt:
+        stop_parts.append("<tptz:PanTilt>true</tptz:PanTilt>")
+    if zoom:
+        stop_parts.append("<tptz:Zoom>true</tptz:Zoom>")
+
+    body = (
+        "<tptz:Stop xmlns:tptz=\"http://www.onvif.org/ver20/ptz/wsdl\">"
+        f"<tptz:ProfileToken>{profile_token}</tptz:ProfileToken>"
+        f"{''.join(stop_parts)}"
+        "</tptz:Stop>"
+    )
+    return build_soap_envelope(body)
+
+
+def send_ptz_stop(ptz_xaddr, profile_token, auth_header=None, pan_tilt=True, zoom=True):
+    headers = {"Content-Type": "application/soap+xml; charset=utf-8"}
+    if auth_header:
+        headers["Authorization"] = auth_header
+    stop_body = build_stop_body(profile_token, pan_tilt=pan_tilt, zoom=zoom)
+    headers["Content-Length"] = str(len(stop_body))
+    scheme, host, port, path = parse_xaddr(ptz_xaddr)
+    return send_http_request(host, scheme, port, "POST", path, headers, stop_body)
+
+
 def extract_service_urls(body):
     try:
         import xml.etree.ElementTree as ET

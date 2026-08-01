@@ -28,6 +28,9 @@ import camera_ptz_control as ptz_module
 
 
 DEFAULT_RTSP_PATH = "11"
+PAN_TILT_STEP = 0.1
+ZOOM_STEP = 0.05
+PAN_TILT_DURATION_MS = 300
 
 
 def load_camera_config(path):
@@ -158,6 +161,33 @@ class PTZController:
             raise RuntimeError(f"PTZ command failed: {status} {reason}")
         return response
 
+    def continuous_move(self, x=None, y=None, zoom=None):
+        if not self.ptz_xaddr or not self.profile_token:
+            raise RuntimeError("PTZ controller is not initialized")
+
+        move_body = ptz_module.build_continuous_move_body(self.profile_token, x=x, y=y, zoom=zoom)
+        ptz_scheme, ptz_host, ptz_port, ptz_path = ptz_module.parse_xaddr(self.ptz_xaddr)
+
+        headers = {"Content-Type": "application/soap+xml; charset=utf-8"}
+        if self.auth_header:
+            headers["Authorization"] = self.auth_header
+        headers["Content-Length"] = str(len(move_body))
+
+        reachable, status, reason, response = ptz_module.send_http_request(
+            ptz_host,
+            ptz_scheme,
+            ptz_port,
+            "POST",
+            ptz_path,
+            headers,
+            move_body,
+        )
+        if not reachable:
+            raise RuntimeError(f"Failed to send continuous PTZ command: {reason}")
+        if status != 200:
+            raise RuntimeError(f"Continuous PTZ command failed: {status} {reason}")
+        return response
+
 
 class CameraLiveApp(tk.Tk):
     def __init__(self, rtsp_uri, ptz_controller, refresh_ms=40):
@@ -185,12 +215,12 @@ class CameraLiveApp(tk.Tk):
         controls = tk.Frame(self)
         controls.pack(fill="x", padx=8, pady=4)
 
-        btn_up = tk.Button(controls, text="Up", command=lambda: self._send_move(0, -0.2, None), width=10)
-        btn_down = tk.Button(controls, text="Down", command=lambda: self._send_move(0, 0.2, None), width=10)
-        btn_left = tk.Button(controls, text="Left", command=lambda: self._send_move(-0.2, 0, None), width=10)
-        btn_right = tk.Button(controls, text="Right", command=lambda: self._send_move(0.2, 0, None), width=10)
-        btn_zoom_in = tk.Button(controls, text="Zoom +", command=lambda: self._send_move(None, None, 0.2), width=10)
-        btn_zoom_out = tk.Button(controls, text="Zoom -", command=lambda: self._send_move(None, None, -0.2), width=10)
+        btn_up = tk.Button(controls, text="Up", command=lambda: self._send_pan_tilt(0, -PAN_TILT_STEP), width=10)
+        btn_down = tk.Button(controls, text="Down", command=lambda: self._send_pan_tilt(0, PAN_TILT_STEP), width=10)
+        btn_left = tk.Button(controls, text="Left", command=lambda: self._send_pan_tilt(-PAN_TILT_STEP, 0), width=10)
+        btn_right = tk.Button(controls, text="Right", command=lambda: self._send_pan_tilt(PAN_TILT_STEP, 0), width=10)
+        btn_zoom_in = tk.Button(controls, text="Zoom +", command=lambda: self._send_zoom(ZOOM_STEP), width=10)
+        btn_zoom_out = tk.Button(controls, text="Zoom -", command=lambda: self._send_zoom(-ZOOM_STEP), width=10)
 
         btn_left.grid(row=0, column=0, padx=4, pady=2)
         btn_up.grid(row=0, column=1, padx=4, pady=2)
@@ -242,9 +272,46 @@ class CameraLiveApp(tk.Tk):
         try:
             response = self.ptz_controller.move(x=x, y=y, zoom=zoom)
             self.status_label.config(text=f"PTZ sent: x={x} y={y} zoom={zoom}")
+            return response
         except Exception as exc:
             messagebox.showerror("PTZ Error", str(exc))
             self.status_label.config(text=f"PTZ error: {exc}")
+
+    def _send_pan_tilt(self, x, y):
+        try:
+            response = self.ptz_controller.continuous_move(x=x, y=y, zoom=None)
+            self.status_label.config(text=f"Pan/Tilt command sent: x={x} y={y}")
+            self.after(PAN_TILT_DURATION_MS, self._stop_pan_tilt)
+            return response
+        except Exception as exc:
+            messagebox.showerror("PTZ Error", str(exc))
+            self.status_label.config(text=f"PTZ error: {exc}")
+
+    def _send_zoom(self, zoom):
+        try:
+            response = self.ptz_controller.continuous_move(x=None, y=None, zoom=zoom)
+            self.status_label.config(text=f"Zoom command sent: {zoom}")
+            self.after(500, self._stop_zoom)
+            return response
+        except Exception as exc:
+            messagebox.showerror("PTZ Error", str(exc))
+            self.status_label.config(text=f"PTZ error: {exc}")
+
+    def _stop_pan_tilt(self):
+        try:
+            ptz_module.send_ptz_stop(self.ptz_controller.ptz_xaddr, self.ptz_controller.profile_token, auth_header=self.ptz_controller.auth_header, pan_tilt=True, zoom=False)
+            self.status_label.config(text="Pan/Tilt stop sent")
+        except Exception as exc:
+            messagebox.showerror("PTZ Stop Error", str(exc))
+            self.status_label.config(text=f"PTZ stop error: {exc}")
+
+    def _stop_zoom(self):
+        try:
+            ptz_module.send_ptz_stop(self.ptz_controller.ptz_xaddr, self.ptz_controller.profile_token, auth_header=self.ptz_controller.auth_header, pan_tilt=False, zoom=True)
+            self.status_label.config(text="Zoom stop sent")
+        except Exception as exc:
+            messagebox.showerror("PTZ Stop Error", str(exc))
+            self.status_label.config(text=f"PTZ stop error: {exc}")
 
     def _on_close(self):
         self.running = False
