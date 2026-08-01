@@ -1,0 +1,19 @@
+# Python artifacts
+__pycache__/
+*.py[cod]
+*$py.class
+
+# Virtual environments
+venv/
+.venv/
+
+# Local camera credentials
+camera.json
+
+# Snapshot output
+cameraGrab/
+
+# Editor files
+*.swp
+*.swo
+.DS_Store
