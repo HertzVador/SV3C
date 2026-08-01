@@ -7,10 +7,14 @@ This workspace contains small Python tools for probing an ONVIF camera and captu
 - `camera.json`
   - Camera configuration used by the scripts.
   - Must include at least `IP Address` and a password field such as `pwd`.
+  - This file is ignored by Git and should contain your local camera credentials.
   - Example fields:
     - `IP Address`
     - `pwd`
     - `username` / `onvif_username` (optional; defaults to `admin` if only `pwd` is present)
+
+- `camera.example.json`
+  - Example configuration file you can copy to `camera.json` and customize locally.
 
 - `ping_onvif_camera.py`
   - Probes camera network reachability and ONVIF service endpoints.

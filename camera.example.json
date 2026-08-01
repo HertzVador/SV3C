@@ -8,5 +8,5 @@
   "Gateway": "192.168.0.1",
   "DNS": "192.168.0.1",
   "Soft Version": "V24.11.46.26.28-20250313",
-  "pwd": "eureka314"
+  "pwd": "REPLACE_WITH_PASSWORD"
 }
