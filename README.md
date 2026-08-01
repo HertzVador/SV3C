@@ -80,6 +80,37 @@ Example with custom output:
 python3 grab_camera_snapshot.py --output my_snapshot.png
 ```
 
+### Live GUI viewer with PTZ control
+
+```bash
+python3 camera_live_gui.py
+```
+
+This starts a Tkinter-based live RTSP viewer with buttons for:
+
+- `Up`, `Down`, `Left`, `Right` for pan/tilt movement
+- `Zoom +`, `Zoom -` for camera zoom control
+
+Requirements:
+
+- `camera.json` must include `IP Address` and camera authentication
+- `opencv-python` installed in the active Python environment
+
+Optional GUI arguments:
+
+- `--config CAMERA_JSON`
+- `--rtsp-path PATH_SUFFIX`
+- `--device-service-url URL`
+- `--device-service-scheme http|https`
+- `--device-service-port PORT`
+- `--device-service-path PATH`
+
+Example:
+
+```bash
+python3 camera_live_gui.py --rtsp-path 11 --device-service-url http://192.168.0.122:8080/onvif/device_service
+```
+
 ## Notes
 
 - The project expects the camera to expose ONVIF over an HTTP service such as `http://<IP>:8080/onvif/device_service`.
