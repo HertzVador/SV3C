@@ -13,6 +13,12 @@ camera.json
 # Snapshot output
 cameraGrab/
 
+# Downloaded detector weights
+*.pt
+
+# Local Tk runtime extracted when python3-tk is missing
+.tk-runtime/
+
 # Editor files
 *.swp
 *.swo

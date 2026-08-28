@@ -6,6 +6,7 @@ import base64
 import json
 import os
 import sys
+import time
 import http.client
 from urllib.parse import urlparse
 
@@ -18,8 +19,14 @@ DEFAULT_DEVICE_ENDPOINTS = [
 
 
 def load_camera_config(path):
-    with open(path, "r", encoding="utf-8") as handle:
-        config = json.load(handle)
+    try:
+        with open(path, "r", encoding="utf-8") as handle:
+            config = json.load(handle)
+    except FileNotFoundError as exc:
+        raise FileNotFoundError(
+            f"Missing camera config at '{path}'. Create a local camera.json file; "
+            "camera.example.json is only a template and is not used at runtime."
+        ) from exc
 
     if "IP Address" not in config:
         raise KeyError("camera.json must contain an 'IP Address' field")
@@ -47,11 +54,15 @@ def get_auth_header(config):
     return None
 
 
-def send_http_request(host, scheme, port, method, path, headers, body, timeout=10):
+def send_http_request(host, scheme, port, method, path, headers, body, timeout=10, wait_for_response=True):
     connection_class = http.client.HTTPSConnection if scheme == "https" else http.client.HTTPConnection
     connection = connection_class(host, port=port, timeout=timeout)
     try:
         connection.request(method, path, body=body, headers=headers)
+        if not wait_for_response:
+            # PTZ ContinuousMove can hold the HTTP response until motion ends.
+            # Closing after the request is written lets a Stop command land.
+            return True, 200, "sent", ""
         response = connection.getresponse()
         data = response.read().decode("utf-8", errors="replace")
         return True, response.status, response.reason, data
@@ -112,7 +123,7 @@ def build_relative_move_body(profile_token, x=None, y=None, zoom=None):
     return build_soap_envelope(body)
 
 
-def build_continuous_move_body(profile_token, x=None, y=None, zoom=None):
+def build_continuous_move_body(profile_token, x=None, y=None, zoom=None, timeout_seconds=None):
     if x is None and y is None and zoom is None:
         raise ValueError("At least one of x, y, or zoom must be provided")
 
@@ -128,12 +139,17 @@ def build_continuous_move_body(profile_token, x=None, y=None, zoom=None):
             f"<tt:Zoom x=\"{str(zoom)}\"/>"
         )
 
+    timeout_xml = ""
+    if timeout_seconds is not None:
+        timeout_xml = f"<trt:Timeout>PT{float(timeout_seconds):.3f}S</trt:Timeout>"
+
     body = (
         "<trt:ContinuousMove xmlns:trt=\"http://www.onvif.org/ver10/ptz/wsdl\">"
         f"<trt:ProfileToken>{profile_token}</trt:ProfileToken>"
         "<trt:Velocity xmlns:tt=\"http://www.onvif.org/ver10/schema\">"
         f"{''.join(velocity_parts)}"
         "</trt:Velocity>"
+        f"{timeout_xml}"
         "</trt:ContinuousMove>"
     )
     return build_soap_envelope(body)
@@ -155,14 +171,24 @@ def build_stop_body(profile_token, pan_tilt=True, zoom=True):
     return build_soap_envelope(body)
 
 
-def send_ptz_stop(ptz_xaddr, profile_token, auth_header=None, pan_tilt=True, zoom=True):
+def send_ptz_stop(ptz_xaddr, profile_token, auth_header=None, pan_tilt=True, zoom=True, wait_for_response=True, timeout=10):
     headers = {"Content-Type": "application/soap+xml; charset=utf-8"}
     if auth_header:
         headers["Authorization"] = auth_header
     stop_body = build_stop_body(profile_token, pan_tilt=pan_tilt, zoom=zoom)
     headers["Content-Length"] = str(len(stop_body))
     scheme, host, port, path = parse_xaddr(ptz_xaddr)
-    return send_http_request(host, scheme, port, "POST", path, headers, stop_body)
+    return send_http_request(
+        host,
+        scheme,
+        port,
+        "POST",
+        path,
+        headers,
+        stop_body,
+        timeout=timeout,
+        wait_for_response=wait_for_response,
+    )
 
 
 def extract_service_urls(body):
@@ -249,11 +275,19 @@ def find_device_service_endpoint(
     body = build_get_services_body()
     headers["Content-Length"] = str(len(body))
 
-    def test_endpoint(scheme, host, port, path):
-        reachable, status, reason, response_body = send_http_request(host, scheme, port, "POST", path, headers, body)
-        if debug:
-            print(f"TEST {scheme}://{host}:{port}{path} -> {reachable} {status} {reason}")
-        return reachable, status, reason, response_body
+    def test_endpoint(scheme, host, port, path, attempts=3, timeout=3):
+        last = (False, None, "", "")
+        for attempt in range(attempts):
+            reachable, status, reason, response_body = send_http_request(
+                host, scheme, port, "POST", path, headers, body, timeout=timeout
+            )
+            if debug:
+                print(f"TEST {scheme}://{host}:{port}{path} try={attempt + 1} -> {reachable} {status} {reason}")
+            if reachable and status == 200 and "getservicesresponse" in response_body.lower():
+                return reachable, status, reason, response_body
+            last = (reachable, status, reason, response_body)
+            time.sleep(0.2)
+        return last
 
     if explicit_device_service_url:
         scheme, host, port, path = parse_xaddr(explicit_device_service_url)
@@ -262,19 +296,18 @@ def find_device_service_endpoint(
             return scheme, host, port, path, response_body
         raise RuntimeError(f"Explicit device service URL failed: {scheme}://{host}:{port}{path} status={status} reason={reason}")
 
+    candidates = []
     if explicit_device_service_scheme and explicit_device_service_path:
         scheme = explicit_device_service_scheme
         port = explicit_device_service_port or (443 if scheme == "https" else 80)
         path = explicit_device_service_path
-        reachable, status, reason, response_body = test_endpoint(scheme, ip_address, port, path)
-        if reachable and status == 200 and "getservicesresponse" in response_body.lower():
-            return scheme, ip_address, port, path, response_body
-        raise RuntimeError(
-            f"Explicit device service path failed: {scheme}://{ip_address}:{port}{path} status={status} reason={reason}"
-        )
+        candidates.append((scheme, port, path))
+    for item in DEFAULT_DEVICE_ENDPOINTS:
+        if item not in candidates:
+            candidates.append(item)
 
     last_error = None
-    for scheme, port, path in DEFAULT_DEVICE_ENDPOINTS:
+    for scheme, port, path in candidates:
         reachable, status, reason, response_body = test_endpoint(scheme, ip_address, port, path)
         if reachable and status == 200 and "getservicesresponse" in response_body.lower():
             return scheme, ip_address, port, path, response_body

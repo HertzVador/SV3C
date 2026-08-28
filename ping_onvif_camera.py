@@ -14,8 +14,14 @@ from urllib.parse import urlparse
 
 
 def load_camera_config(config_path):
-    with open(config_path, "r", encoding="utf-8") as file:
-        config = json.load(file)
+    try:
+        with open(config_path, "r", encoding="utf-8") as file:
+            config = json.load(file)
+    except FileNotFoundError as exc:
+        raise FileNotFoundError(
+            f"Missing camera config at '{config_path}'. Create a local camera.json file; "
+            "camera.example.json is only a template and is not used at runtime."
+        ) from exc
 
     if "IP Address" not in config:
         raise KeyError("camera.json must contain an 'IP Address' field")

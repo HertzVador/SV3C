@@ -4,9 +4,15 @@
 import argparse
 import base64
 import json
+import os
+import select
+import shutil
+import subprocess
 import threading
 import time
 from urllib.parse import quote_plus
+
+import numpy as np
 
 import tkinter as tk
 from tkinter import messagebox
@@ -30,12 +36,24 @@ import camera_ptz_control as ptz_module
 DEFAULT_RTSP_PATH = "11"
 PAN_TILT_STEP = 0.1
 ZOOM_STEP = 0.05
-PAN_TILT_DURATION_MS = 300
+PAN_TILT_DURATION_MS = 500
+FRAME_WIDTH = 640
+FRAME_HEIGHT = 360
+FRAME_READ_TIMEOUT_SECONDS = 10
+BLANK_FRAME_MAX_MEAN = 20.0
+BLANK_FRAME_MAX_STDDEV = 2.0
+BLANK_FRAME_SKIP_LIMIT = 5
 
 
 def load_camera_config(path):
-    with open(path, "r", encoding="utf-8") as handle:
-        config = json.load(handle)
+    try:
+        with open(path, "r", encoding="utf-8") as handle:
+            config = json.load(handle)
+    except FileNotFoundError as exc:
+        raise FileNotFoundError(
+            f"Missing camera config at '{path}'. Create a local camera.json file; "
+            "camera.example.json is only a template and is not used at runtime."
+        ) from exc
     if "IP Address" not in config:
         raise KeyError("camera.json must contain an 'IP Address' field")
     return config
@@ -69,6 +87,20 @@ def build_rtsp_uri(config, rtsp_path=None):
         encoded_password = quote_plus(password)
         return f"rtsp://{encoded_user}:{encoded_password}@{ip}:554/{rtsp_path}"
     return f"rtsp://{ip}:554/{rtsp_path}"
+
+
+class UnavailablePTZController:
+    def __init__(self, error):
+        self.error = str(error)
+        self.ptz_xaddr = None
+        self.profile_token = None
+        self.auth_header = None
+
+    def move(self, *args, **kwargs):
+        raise RuntimeError(f"PTZ is not connected: {self.error}")
+
+    def continuous_move(self, *args, **kwargs):
+        raise RuntimeError(f"PTZ is not connected: {self.error}")
 
 
 class PTZController:
@@ -134,7 +166,7 @@ class PTZController:
 
         raise RuntimeError("No media profile tokens found in GetProfiles response")
 
-    def move(self, x=None, y=None, zoom=None):
+    def move(self, x=None, y=None, zoom=None, wait_for_response=True):
         if not self.ptz_xaddr or not self.profile_token:
             raise RuntimeError("PTZ controller is not initialized")
 
@@ -154,6 +186,7 @@ class PTZController:
             ptz_path,
             headers,
             move_body,
+            wait_for_response=wait_for_response,
         )
         if not reachable:
             raise RuntimeError(f"Failed to send PTZ command: {reason}")
@@ -161,11 +194,13 @@ class PTZController:
             raise RuntimeError(f"PTZ command failed: {status} {reason}")
         return response
 
-    def continuous_move(self, x=None, y=None, zoom=None):
+    def continuous_move(self, x=None, y=None, zoom=None, timeout_seconds=None, wait_for_response=True):
         if not self.ptz_xaddr or not self.profile_token:
             raise RuntimeError("PTZ controller is not initialized")
 
-        move_body = ptz_module.build_continuous_move_body(self.profile_token, x=x, y=y, zoom=zoom)
+        move_body = ptz_module.build_continuous_move_body(
+            self.profile_token, x=x, y=y, zoom=zoom, timeout_seconds=timeout_seconds
+        )
         ptz_scheme, ptz_host, ptz_port, ptz_path = ptz_module.parse_xaddr(self.ptz_xaddr)
 
         headers = {"Content-Type": "application/soap+xml; charset=utf-8"}
@@ -181,6 +216,7 @@ class PTZController:
             ptz_path,
             headers,
             move_body,
+            wait_for_response=wait_for_response,
         )
         if not reachable:
             raise RuntimeError(f"Failed to send continuous PTZ command: {reason}")
@@ -201,6 +237,9 @@ class CameraLiveApp(tk.Tk):
         self.video_capture = None
         self.running = False
         self.photo_image = None
+        self.blank_frame_count = 0
+        self._fps_frame_count = 0
+        self._fps_last_update = time.monotonic()
 
         self._build_ui()
         self._start_video_thread()
@@ -229,33 +268,130 @@ class CameraLiveApp(tk.Tk):
         btn_zoom_in.grid(row=0, column=4, padx=4, pady=2)
         btn_zoom_out.grid(row=0, column=5, padx=4, pady=2)
 
+        self.fps_label = tk.Label(controls, text="-- FPS", width=10, anchor="e")
+        self.fps_label.grid(row=0, column=6, padx=(16, 4), pady=2)
+
     def _start_video_thread(self):
         self.running = True
-        self.video_capture = cv2.VideoCapture(self.rtsp_uri)
-        if not self.video_capture.isOpened():
-            messagebox.showerror("Stream Error", f"Unable to open RTSP stream: {self.rtsp_uri}")
-            self.destroy()
-            return
+        self.ffmpeg_proc = None
+
+        ffmpeg_bin = shutil.which("ffmpeg")
+        if ffmpeg_bin:
+            try:
+                self.ffmpeg_proc = subprocess.Popen(
+                    [
+                        ffmpeg_bin,
+                        "-hide_banner",
+                        "-loglevel",
+                        "error",
+                        "-rtsp_transport",
+                        "tcp",
+                        "-fflags",
+                        "nobuffer",
+                        "-flags",
+                        "low_delay",
+                        "-i",
+                        self.rtsp_uri,
+                        "-vf",
+                        "fps=15,scale=640:360",
+                        "-f",
+                        "rawvideo",
+                        "-pix_fmt",
+                        "bgr24",
+                        "-",
+                    ],
+                    stdout=subprocess.PIPE,
+                    # Do not leave stderr unread: a full stderr pipe can stop
+                    # FFmpeg and make the video appear to buffer forever.
+                    stderr=subprocess.DEVNULL,
+                    bufsize=0,
+                )
+                self.video_capture = None
+            except Exception:
+                self.ffmpeg_proc = None
+
+        if self.ffmpeg_proc is None:
+            self.video_capture = cv2.VideoCapture(self.rtsp_uri)
+            if self.video_capture is not None:
+                self.video_capture.set(cv2.CAP_PROP_BUFFERSIZE, 1)
+            if not self.video_capture.isOpened():
+                messagebox.showerror("Stream Error", f"Unable to open RTSP stream: {self.rtsp_uri}")
+                self.destroy()
+                return
 
         thread = threading.Thread(target=self._video_loop, daemon=True)
         thread.start()
 
-    def _video_loop(self):
-        while self.running:
-            success, frame = self.video_capture.read()
-            if not success or frame is None:
-                self.status_label.config(text="Unable to read stream frame; retrying...")
-                time.sleep(0.5)
-                continue
+    def _read_ffmpeg_frame(self, expected_bytes):
+        """Read exactly one raw frame without losing partial pipe reads."""
+        if self.ffmpeg_proc is None or self.ffmpeg_proc.stdout is None:
+            return None
 
-            frame = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
+        frame_data = bytearray()
+        deadline = time.monotonic() + FRAME_READ_TIMEOUT_SECONDS
+        stdout_fd = self.ffmpeg_proc.stdout.fileno()
+
+        while self.running and len(frame_data) < expected_bytes:
+            if self.ffmpeg_proc.poll() is not None:
+                return None
+
+            remaining_time = deadline - time.monotonic()
+            if remaining_time <= 0:
+                return None
+
+            readable, _, _ = select.select([stdout_fd], [], [], remaining_time)
+            if not readable:
+                return None
+
+            chunk = os.read(stdout_fd, expected_bytes - len(frame_data))
+            if not chunk:
+                return None
+            frame_data.extend(chunk)
+
+        return bytes(frame_data) if len(frame_data) == expected_bytes else None
+
+    def _video_loop(self):
+        width = FRAME_WIDTH
+        height = FRAME_HEIGHT
+        expected = width * height * 3
+
+        while self.running:
+            if self.ffmpeg_proc is not None and self.ffmpeg_proc.stdout is not None:
+                chunk = self._read_ffmpeg_frame(expected)
+                if chunk is None:
+                    self.status_label.config(text="FFmpeg stream stopped or timed out")
+                    break
+                frame = np.frombuffer(chunk, dtype=np.uint8).reshape((height, width, 3))
+            else:
+                success, frame = self.video_capture.read()
+                if not success or frame is None:
+                    self.status_label.config(text="Unable to read stream frame; retrying...")
+                    time.sleep(0.5)
+                    continue
+
+            # A damaged/interrupted RTSP decode can occasionally produce a
+            # full-sized but nearly uniform black frame. Keep the previous
+            # image for short glitches, but show the dark feed if it persists.
+            is_blank = (
+                float(frame.mean()) <= BLANK_FRAME_MAX_MEAN
+                and float(frame.std()) <= BLANK_FRAME_MAX_STDDEV
+            )
+            if is_blank:
+                self.blank_frame_count += 1
+                if self.blank_frame_count <= BLANK_FRAME_SKIP_LIMIT:
+                    continue
+            else:
+                self.blank_frame_count = 0
+
+            frame = self._prepare_display_frame(frame)
+
             if PIL_AVAILABLE:
-                image = Image.fromarray(frame)
-                image = image.resize((640, 360), Image.LANCZOS)
+                rgb_frame = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
+                image = Image.fromarray(rgb_frame)
                 self.photo_image = ImageTk.PhotoImage(image)
             else:
-                height, width = frame.shape[:2]
-                resized = cv2.resize(frame, (640, int(640 * height / width)))
+                height_actual, width_actual = frame.shape[:2]
+                resized = cv2.resize(frame, (640, int(640 * height_actual / width_actual)))
                 ret, buf = cv2.imencode('.png', resized)
                 if not ret:
                     self.status_label.config(text="Failed to encode video frame")
@@ -265,8 +401,24 @@ class CameraLiveApp(tk.Tk):
                 b64_data = base64.b64encode(png_bytes).decode('ascii')
                 self.photo_image = tk.PhotoImage(data=b64_data)
             self.video_label.config(image=self.photo_image)
-            self.status_label.config(text=f"Streaming from: {self.rtsp_uri}")
+            self.status_label.config(text=f"Streaming low-latency from: {self.rtsp_uri}")
+            self._update_fps()
             time.sleep(self.refresh_ms / 1000.0)
+
+    def _update_fps(self):
+        self._fps_frame_count += 1
+        now = time.monotonic()
+        elapsed = now - self._fps_last_update
+        if elapsed < 0.5:
+            return
+        fps = self._fps_frame_count / elapsed
+        self.fps_label.config(text=f"{fps:.1f} FPS")
+        self._fps_frame_count = 0
+        self._fps_last_update = now
+
+    def _prepare_display_frame(self, frame):
+        """Extension point for optional frame processing such as detection."""
+        return frame
 
     def _send_move(self, x, y, zoom):
         try:
@@ -277,44 +429,60 @@ class CameraLiveApp(tk.Tk):
             messagebox.showerror("PTZ Error", str(exc))
             self.status_label.config(text=f"PTZ error: {exc}")
 
+    def _run_ptz_background(self, fn, error_title):
+        def worker():
+            try:
+                fn()
+            except Exception as exc:
+                self.after(0, lambda e=exc: self._report_ptz_error(error_title, e))
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def _report_ptz_error(self, title, exc):
+        messagebox.showerror(title, str(exc))
+        self.status_label.config(text=f"{title}: {exc}")
+
     def _send_pan_tilt(self, x, y):
-        try:
-            response = self.ptz_controller.continuous_move(x=x, y=y, zoom=None)
-            self.status_label.config(text=f"Pan/Tilt command sent: x={x} y={y}")
-            self.after(PAN_TILT_DURATION_MS, self._stop_pan_tilt)
-            return response
-        except Exception as exc:
-            messagebox.showerror("PTZ Error", str(exc))
-            self.status_label.config(text=f"PTZ error: {exc}")
+        self._run_ptz_background(
+            lambda: self._jog_relative(x=x, y=y, zoom=None, stop_after_ms=PAN_TILT_DURATION_MS),
+            "PTZ Error",
+        )
+        self.status_label.config(text=f"Pan/Tilt command sent: x={x} y={y}")
 
     def _send_zoom(self, zoom):
-        try:
-            response = self.ptz_controller.continuous_move(x=None, y=None, zoom=zoom)
-            self.status_label.config(text=f"Zoom command sent: {zoom}")
-            self.after(500, self._stop_zoom)
-            return response
-        except Exception as exc:
-            messagebox.showerror("PTZ Error", str(exc))
-            self.status_label.config(text=f"PTZ error: {exc}")
+        self._run_ptz_background(
+            lambda: self._jog_relative(x=None, y=None, zoom=zoom, stop_after_ms=500),
+            "PTZ Error",
+        )
+        self.status_label.config(text=f"Zoom command sent: {zoom}")
 
-    def _stop_pan_tilt(self):
-        try:
-            ptz_module.send_ptz_stop(self.ptz_controller.ptz_xaddr, self.ptz_controller.profile_token, auth_header=self.ptz_controller.auth_header, pan_tilt=True, zoom=False)
-            self.status_label.config(text="Pan/Tilt stop sent")
-        except Exception as exc:
-            messagebox.showerror("PTZ Stop Error", str(exc))
-            self.status_label.config(text=f"PTZ stop error: {exc}")
+    def _jog_relative(self, x=None, y=None, zoom=None, stop_after_ms=500):
+        # Keep the RelativeMove that actually drives this camera, and overlap
+        # a Stop on a second HTTP connection so it can cut the motion short.
+        def stop_later():
+            time.sleep(stop_after_ms / 1000.0)
+            if not self.ptz_controller.ptz_xaddr or not self.ptz_controller.profile_token:
+                return
+            ptz_module.send_ptz_stop(
+                self.ptz_controller.ptz_xaddr,
+                self.ptz_controller.profile_token,
+                auth_header=self.ptz_controller.auth_header,
+                pan_tilt=zoom is None,
+                zoom=zoom is not None,
+                wait_for_response=True,
+            )
 
-    def _stop_zoom(self):
-        try:
-            ptz_module.send_ptz_stop(self.ptz_controller.ptz_xaddr, self.ptz_controller.profile_token, auth_header=self.ptz_controller.auth_header, pan_tilt=False, zoom=True)
-            self.status_label.config(text="Zoom stop sent")
-        except Exception as exc:
-            messagebox.showerror("PTZ Stop Error", str(exc))
-            self.status_label.config(text=f"PTZ stop error: {exc}")
+        threading.Thread(target=stop_later, daemon=True).start()
+        self.ptz_controller.move(x=x, y=y, zoom=zoom, wait_for_response=True)
 
     def _on_close(self):
         self.running = False
+        if self.ffmpeg_proc is not None and self.ffmpeg_proc.poll() is None:
+            self.ffmpeg_proc.terminate()
+            try:
+                self.ffmpeg_proc.wait(timeout=2)
+            except subprocess.TimeoutExpired:
+                self.ffmpeg_proc.kill()
         if self.video_capture:
             self.video_capture.release()
         self.destroy()
@@ -345,10 +513,11 @@ def main():
             device_service_path=args.device_service_path,
         )
     except Exception as exc:
-        messagebox.showerror("PTZ Initialization Failed", str(exc))
-        raise
+        ptz_controller = UnavailablePTZController(exc)
 
     app = CameraLiveApp(rtsp_uri, ptz_controller)
+    if isinstance(ptz_controller, UnavailablePTZController):
+        app.status_label.config(text=f"PTZ unavailable: {ptz_controller.error}")
     app.mainloop()
 
 
