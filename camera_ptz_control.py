@@ -8,7 +8,7 @@ import os
 import sys
 import time
 import http.client
-from urllib.parse import urlparse
+from urllib.parse import quote, urlparse
 
 
 DEFAULT_DEVICE_ENDPOINTS = [
@@ -68,6 +68,42 @@ def send_http_request(host, scheme, port, method, path, headers, body, timeout=1
         return True, response.status, response.reason, data
     except Exception as exc:
         return False, None, str(exc), ""
+    finally:
+        connection.close()
+
+
+NATIVE_PTZ_ACTIONS = {
+    "up", "down", "left", "right", "zoomin", "zoomout", "stop"
+}
+
+
+def native_ptz_action(config, action, speed=12, timeout=3):
+    if action not in NATIVE_PTZ_ACTIONS:
+        raise ValueError(f"Unsupported native PTZ action: {action}")
+
+    ip_address = config["IP Address"]
+    speed = max(1, min(12, int(speed)))
+    path = (
+        "/cgi-bin/hi3510/ptzctrl.cgi?-step=0&-act="
+        f"{quote(action, safe='')}&-speed={speed}"
+    )
+    headers = {}
+    auth_header = get_auth_header(config)
+    if auth_header:
+        headers["Authorization"] = auth_header
+
+    connection = http.client.HTTPConnection(ip_address, port=80, timeout=timeout)
+    try:
+        connection.request("GET", path, headers=headers)
+        response = connection.getresponse()
+        response_body = response.read().decode("utf-8", errors="replace")
+        if response.status >= 400:
+            raise RuntimeError(
+                f"Native PTZ action {action} failed: HTTP {response.status}"
+            )
+        return response.status, response_body
+    except OSError as exc:
+        raise RuntimeError(f"Native PTZ action {action} failed: {exc}") from exc
     finally:
         connection.close()
 
@@ -320,8 +356,27 @@ def find_device_service_endpoint(
 
 
 def main():
-    parser = argparse.ArgumentParser(description="Move an ONVIF camera on X/Y axes and zoom in/out.")
+    parser = argparse.ArgumentParser(description="Move an SV3C or ONVIF PTZ camera.")
     parser.add_argument("--config", default="camera.json", help="Path to camera JSON config file")
+    parser.add_argument(
+        "--mode",
+        choices=["native", "onvif"],
+        default="native",
+        help="PTZ protocol: native SV3C CGI or ONVIF (default: native)",
+    )
+    parser.add_argument(
+        "--action",
+        choices=sorted(NATIVE_PTZ_ACTIONS),
+        help="Native browser-style action; use with --mode native",
+    )
+    parser.add_argument(
+        "--speed",
+        type=int,
+        choices=range(1, 13),
+        metavar="1-12",
+        default=12,
+        help="Native SV3C speed (default: 12)",
+    )
     parser.add_argument("--device-service-url", help="Explicit ONVIF device service URL, e.g. http://IP:8080/onvif/device_service")
     parser.add_argument("--device-service-scheme", choices=["http", "https"], default="http", help="ONVIF device service scheme when using camera.json IP")
     parser.add_argument("--device-service-port", type=int, default=8080, help="ONVIF device service port when using camera.json IP")
@@ -332,14 +387,33 @@ def main():
     parser.add_argument("--profile-token", help="Media profile token to use for PTZ control")
     args = parser.parse_args()
 
-    if args.x is None and args.y is None and args.zoom is None:
-        parser.error("One of --x, --y, or --zoom is required")
+    if args.action and args.mode != "native":
+        parser.error("--action can only be used with --mode native")
+    if args.action is None and args.x is None and args.y is None and args.zoom is None:
+        parser.error("One of --x, --y, --zoom, or --action is required")
 
     config = load_camera_config(args.config)
     ip_address = config["IP Address"]
     auth_header = get_auth_header(config)
 
     print("PTZ command started", flush=True)
+    if args.mode == "native":
+        if args.action:
+            action = args.action
+        elif args.zoom is not None:
+            action = "zoomin" if args.zoom > 0 else "zoomout"
+        elif args.x is not None:
+            action = "right" if args.x > 0 else "left"
+        else:
+            action = "down" if args.y > 0 else "up"
+
+        status, response_body = native_ptz_action(config, action, speed=args.speed)
+        print(f"Native PTZ action sent: {action} at speed {args.speed}", flush=True)
+        print(f"HTTP status: {status}", flush=True)
+        if response_body:
+            print(response_body, flush=True)
+        return
+
     if args.device_service_url:
         print(f"Using explicit ONVIF device service URL: {args.device_service_url}", flush=True)
     else:

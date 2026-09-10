@@ -11,11 +11,13 @@ import base64
 import json
 import os
 import select
+import queue
 import shutil
 import subprocess
 import threading
 import time
-from urllib.parse import quote_plus
+from urllib.parse import quote, quote_plus
+import http.client
 
 import numpy as np
 
@@ -48,7 +50,8 @@ FRAME_HEIGHT = 720
 FRAME_READ_TIMEOUT_SECONDS = 10
 BLANK_FRAME_MAX_MEAN = 20.0
 BLANK_FRAME_MAX_STDDEV = 2.0
-BLANK_FRAME_SKIP_LIMIT = 5
+BLANK_FRAME_DARK_MEAN_LIMIT = 45.0
+BLANK_FRAME_DARK_RATIO_LIMIT = 0.98
 
 
 def load_camera_config(path):
@@ -107,6 +110,78 @@ class UnavailablePTZController:
 
     def continuous_move(self, *args, **kwargs):
         raise RuntimeError(f"PTZ is not connected: {self.error}")
+
+
+class NativePTZController:
+    """Use the SV3C/Hipcam CGI PTZ endpoint used by its web portal."""
+
+    is_native = True
+
+    def __init__(self, config, speed=12):
+        self.ip_address = config["IP Address"]
+        self.auth_header = ptz_module.get_auth_header(config)
+        self.speed = max(1, min(12, int(speed)))
+
+    def send_action(self, action, speed=None):
+        if action not in {
+            "up", "down", "left", "right", "zoomin", "zoomout", "stop"
+        }:
+            raise ValueError(f"Unsupported native PTZ action: {action}")
+
+        selected_speed = self.speed if speed is None else max(1, min(12, int(speed)))
+        path = (
+            "/cgi-bin/hi3510/ptzctrl.cgi?-step=0&-act="
+            f"{quote(action, safe='')}&-speed={selected_speed}"
+        )
+        headers = {}
+        if self.auth_header:
+            headers["Authorization"] = self.auth_header
+
+        connection = http.client.HTTPConnection(self.ip_address, port=80, timeout=3)
+        try:
+            connection.request("GET", path, headers=headers)
+            response = connection.getresponse()
+            response.read()
+            if response.status >= 400:
+                raise RuntimeError(
+                    f"Native PTZ action {action} failed: HTTP {response.status}"
+                )
+            return response.status
+        except OSError as exc:
+            raise RuntimeError(f"Native PTZ action {action} failed: {exc}") from exc
+        finally:
+            connection.close()
+
+
+class BrowserJpegCapture:
+    """Read the stable JPEG preview endpoint used by the camera web UI."""
+
+    def __init__(self, config, timeout=5):
+        self.ip_address = config["IP Address"]
+        self.auth_header = ptz_module.get_auth_header(config)
+        self.timeout = timeout
+
+    def read(self):
+        headers = {}
+        if self.auth_header:
+            headers["Authorization"] = self.auth_header
+        path = f"/tmpfs/auto.jpg?timestamp={time.time_ns()}"
+        connection = http.client.HTTPConnection(self.ip_address, port=80, timeout=self.timeout)
+        try:
+            connection.request("GET", path, headers=headers)
+            response = connection.getresponse()
+            payload = response.read()
+            if response.status != 200:
+                return False, None
+            frame = cv2.imdecode(np.frombuffer(payload, dtype=np.uint8), cv2.IMREAD_COLOR)
+            return frame is not None, frame
+        except (OSError, cv2.error):
+            return False, None
+        finally:
+            connection.close()
+
+    def release(self):
+        pass
 
 
 class PTZController:
@@ -232,7 +307,7 @@ class PTZController:
 
 
 class CameraLiveApp(tk.Tk):
-    def __init__(self, rtsp_uri, ptz_controller, refresh_ms=40):
+    def __init__(self, rtsp_uri, ptz_controller, config=None, video_source="rtsp", refresh_ms=40):
         super().__init__()
         self.title(
             f"Camera Live Stream + PTZ ({FRAME_WIDTH}x{FRAME_HEIGHT})"
@@ -241,17 +316,25 @@ class CameraLiveApp(tk.Tk):
 
         self.rtsp_uri = rtsp_uri
         self.ptz_controller = ptz_controller
+        self.camera_config = config
+        self.video_source = video_source
         self.refresh_ms = refresh_ms
         self.video_capture = None
+        self.capture_thread = None
+        self.latest_capture_frame = None
+        self.capture_lock = threading.Lock()
+        self.capture_event = threading.Event()
         self.running = False
         self.photo_image = None
         self.ffmpeg_proc = None
         self.blank_frame_count = 0
+        self.display_queue = queue.Queue(maxsize=1)
         self._display_size = (FRAME_WIDTH, FRAME_HEIGHT)
         self._fps_frame_count = 0
         self._fps_last_update = time.monotonic()
 
         self._build_ui()
+        self.after(15, self._drain_display_queue)
         self._start_video_thread()
 
     def _build_ui(self):
@@ -272,12 +355,12 @@ class CameraLiveApp(tk.Tk):
         controls = tk.Frame(self)
         controls.grid(row=2, column=0, sticky="ew", padx=8, pady=4)
 
-        btn_up = tk.Button(controls, text="Up", command=lambda: self._send_pan_tilt(0, -PAN_TILT_STEP), width=10)
-        btn_down = tk.Button(controls, text="Down", command=lambda: self._send_pan_tilt(0, PAN_TILT_STEP), width=10)
-        btn_left = tk.Button(controls, text="Left", command=lambda: self._send_pan_tilt(-PAN_TILT_STEP, 0), width=10)
-        btn_right = tk.Button(controls, text="Right", command=lambda: self._send_pan_tilt(PAN_TILT_STEP, 0), width=10)
-        btn_zoom_in = tk.Button(controls, text="Zoom +", command=lambda: self._send_zoom(ZOOM_STEP), width=10)
-        btn_zoom_out = tk.Button(controls, text="Zoom -", command=lambda: self._send_zoom(-ZOOM_STEP), width=10)
+        btn_up = self._make_ptz_button(controls, "Up", "up", (0, -PAN_TILT_STEP))
+        btn_down = self._make_ptz_button(controls, "Down", "down", (0, PAN_TILT_STEP))
+        btn_left = self._make_ptz_button(controls, "Left", "left", (-PAN_TILT_STEP, 0))
+        btn_right = self._make_ptz_button(controls, "Right", "right", (PAN_TILT_STEP, 0))
+        btn_zoom_in = self._make_ptz_button(controls, "Zoom +", "zoomin", ZOOM_STEP)
+        btn_zoom_out = self._make_ptz_button(controls, "Zoom -", "zoomout", -ZOOM_STEP)
 
         btn_left.grid(row=0, column=0, padx=4, pady=2)
         btn_up.grid(row=0, column=1, padx=4, pady=2)
@@ -300,6 +383,39 @@ class CameraLiveApp(tk.Tk):
         self.geometry(f"{win_w}x{win_h}")
         self.minsize(640, 280)
 
+    def _make_ptz_button(self, parent, label, native_action, onvif_value):
+        if getattr(self.ptz_controller, "is_native", False):
+            button = tk.Button(parent, text=label, width=10)
+            button.bind(
+                "<ButtonPress-1>",
+                lambda _event, action=native_action: self._native_start(action),
+            )
+            button.bind(
+                "<ButtonRelease-1>",
+                lambda _event: self._native_stop(),
+            )
+            button.bind("<Leave>", lambda _event: self._native_stop())
+            return button
+
+        if isinstance(onvif_value, tuple):
+            command = lambda: self._send_pan_tilt(*onvif_value)
+        else:
+            command = lambda: self._send_zoom(onvif_value)
+        return tk.Button(parent, text=label, command=command, width=10)
+
+    def _native_start(self, action):
+        self._run_ptz_background(
+            lambda: self.ptz_controller.send_action(action),
+            "PTZ Error",
+        )
+        self.status_label.config(text=f"Native PTZ started: {action}")
+
+    def _native_stop(self):
+        self._run_ptz_background(
+            lambda: self.ptz_controller.send_action("stop"),
+            "PTZ Error",
+        )
+
     def _on_video_configure(self, event):
         if event.width > 1 and event.height > 1:
             self._display_size = (event.width, event.height)
@@ -311,8 +427,31 @@ class CameraLiveApp(tk.Tk):
         scale = min(box_w / src_w, box_h / src_h)
         return max(1, int(src_w * scale)), max(1, int(src_h * scale))
 
+    @staticmethod
+    def _is_black_frame(frame):
+        frame_mean = float(frame.mean())
+        frame_stddev = float(frame.std())
+        dark_ratio = float(
+            np.mean(np.max(frame, axis=2) <= BLANK_FRAME_DARK_MEAN_LIMIT)
+        )
+        return (
+            frame_mean <= BLANK_FRAME_MAX_MEAN
+            and frame_stddev <= BLANK_FRAME_MAX_STDDEV
+        ) or (
+            frame_mean <= BLANK_FRAME_DARK_MEAN_LIMIT
+            and dark_ratio >= BLANK_FRAME_DARK_RATIO_LIMIT
+        )
+
     def _start_video_thread(self):
         self.running = True
+        if self.video_source == "browser":
+            if self.camera_config is None:
+                self.camera_config = load_camera_config("camera.json")
+            self.video_capture = BrowserJpegCapture(self.camera_config)
+            thread = threading.Thread(target=self._video_loop, daemon=True)
+            thread.start()
+            return
+
         ffmpeg_bin = shutil.which("ffmpeg")
         if ffmpeg_bin:
             try:
@@ -362,9 +501,24 @@ class CameraLiveApp(tk.Tk):
                 messagebox.showerror("Stream Error", f"Unable to open RTSP stream: {self.rtsp_uri}")
                 self.destroy()
                 return
+            self.capture_thread = threading.Thread(
+                target=self._capture_latest_frame_loop,
+                daemon=True,
+            )
+            self.capture_thread.start()
 
         thread = threading.Thread(target=self._video_loop, daemon=True)
         thread.start()
+
+    def _capture_latest_frame_loop(self):
+        while self.running and self.video_capture is not None:
+            success, frame = self.video_capture.read()
+            if not success or frame is None:
+                time.sleep(0.05)
+                continue
+            with self.capture_lock:
+                self.latest_capture_frame = frame
+            self.capture_event.set()
 
     def _read_ffmpeg_frame(self, expected_bytes):
         """Read the newest complete frame, dropping any already-queued ones."""
@@ -415,31 +569,34 @@ class CameraLiveApp(tk.Tk):
 
         while self.running:
             loop_started = time.monotonic()
-            if self.ffmpeg_proc is not None and self.ffmpeg_proc.stdout is not None:
+            if self.video_source == "browser":
+                success, frame = self.video_capture.read()
+                if not success or frame is None:
+                    time.sleep(0.1)
+                    continue
+            elif self.ffmpeg_proc is not None and self.ffmpeg_proc.stdout is not None:
                 chunk = self._read_ffmpeg_frame(expected)
                 if chunk is None:
-                    self.status_label.config(text="FFmpeg stream stopped or timed out")
                     break
                 frame = np.frombuffer(chunk, dtype=np.uint8).reshape(
                     (FRAME_HEIGHT, FRAME_WIDTH, 3)
                 )
             else:
-                success, frame = self.video_capture.read()
-                if not success or frame is None:
-                    self.status_label.config(text="Unable to read stream frame; retrying...")
-                    time.sleep(0.5)
+                if not self.capture_event.wait(timeout=1.0):
+                    continue
+                with self.capture_lock:
+                    frame = self.latest_capture_frame
+                    self.latest_capture_frame = None
+                self.capture_event.clear()
+                if frame is None:
                     continue
 
-            is_blank = (
-                float(frame.mean()) <= BLANK_FRAME_MAX_MEAN
-                and float(frame.std()) <= BLANK_FRAME_MAX_STDDEV
-            )
-            if is_blank:
+            if self._is_black_frame(frame):
+                # Match the browser viewer: failed/blank captures never
+                # replace the last valid image on screen.
                 self.blank_frame_count += 1
-                if self.blank_frame_count <= BLANK_FRAME_SKIP_LIMIT:
-                    continue
-            else:
-                self.blank_frame_count = 0
+                continue
+            self.blank_frame_count = 0
 
             frame = self._prepare_display_frame(frame)
 
@@ -448,25 +605,48 @@ class CameraLiveApp(tk.Tk):
             if (disp_w, disp_h) != (src_w, src_h):
                 frame = cv2.resize(frame, (disp_w, disp_h), interpolation=cv2.INTER_LINEAR)
 
-            if PIL_AVAILABLE:
-                rgb_frame = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
-                self.photo_image = ImageTk.PhotoImage(Image.fromarray(rgb_frame))
-            else:
-                ret, buf = cv2.imencode('.png', frame)
-                if not ret:
-                    self.status_label.config(text="Failed to encode video frame")
-                    continue
-                png_bytes = buf.tobytes()
-                b64_data = base64.b64encode(png_bytes).decode('ascii')
-                self.photo_image = tk.PhotoImage(data=b64_data)
-            self.video_label.config(image=self.photo_image)
-            self.status_label.config(
-                text=f"Streaming {FRAME_WIDTH}x{FRAME_HEIGHT} from: {self.rtsp_uri}"
-            )
-            self._update_fps()
+            try:
+                self.display_queue.get_nowait()
+            except queue.Empty:
+                pass
+            try:
+                self.display_queue.put_nowait((frame, self.video_source))
+            except queue.Full:
+                pass
             remaining = self.refresh_ms / 1000.0 - (time.monotonic() - loop_started)
             if remaining > 0:
                 time.sleep(remaining)
+
+    def _drain_display_queue(self):
+        if not self.running:
+            return
+        try:
+            frame, source = self.display_queue.get_nowait()
+        except queue.Empty:
+            self.after(15, self._drain_display_queue)
+            return
+
+        if PIL_AVAILABLE:
+            rgb_frame = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
+            self.photo_image = ImageTk.PhotoImage(Image.fromarray(rgb_frame))
+        else:
+            ret, buf = cv2.imencode('.png', frame)
+            if ret:
+                png_bytes = buf.tobytes()
+                b64_data = base64.b64encode(png_bytes).decode('ascii')
+                self.photo_image = tk.PhotoImage(data=b64_data)
+
+        if self.photo_image is not None:
+            self.video_label.config(image=self.photo_image)
+            self.status_label.config(
+                text=(
+                    f"Streaming browser JPEG {frame.shape[1]}x{frame.shape[0]}"
+                    if source == "browser"
+                    else f"Streaming {FRAME_WIDTH}x{FRAME_HEIGHT} from: {self.rtsp_uri}"
+                )
+            )
+            self._update_fps()
+        self.after(15, self._drain_display_queue)
 
     def _prepare_display_frame(self, frame):
         """Extension point for optional frame processing such as detection."""
@@ -531,6 +711,7 @@ class CameraLiveApp(tk.Tk):
 
     def _on_close(self):
         self.running = False
+        self.capture_event.set()
         if self.ffmpeg_proc is not None and self.ffmpeg_proc.poll() is None:
             self.ffmpeg_proc.terminate()
             try:
@@ -559,6 +740,26 @@ def parse_args():
     parser.add_argument("--device-service-scheme", default="http", choices=["http", "https"], help="Device service scheme")
     parser.add_argument("--device-service-port", type=int, default=8080, help="Device service port")
     parser.add_argument("--device-service-path", default="/onvif/device_service", help="Device service path")
+    parser.add_argument(
+        "--video-source",
+        choices=["browser", "rtsp"],
+        default="rtsp",
+        help="Video source: stable browser JPEG endpoint or RTSP/FFmpeg (default: rtsp)",
+    )
+    parser.add_argument(
+        "--ptz-mode",
+        choices=["auto", "native", "onvif"],
+        default="native",
+        help="PTZ protocol: native SV3C CGI, ONVIF, or auto (default: native)",
+    )
+    parser.add_argument(
+        "--ptz-speed",
+        type=int,
+        choices=range(1, 13),
+        metavar="1-12",
+        default=12,
+        help="Native SV3C PTZ speed (default: 12)",
+    )
     return parser.parse_args()
 
 
@@ -567,18 +768,21 @@ def main():
     config = load_camera_config(args.config)
     rtsp_uri = build_rtsp_uri(config, args.rtsp_path)
 
-    try:
-        ptz_controller = PTZController(
-            config,
-            device_service_url=args.device_service_url,
-            device_service_scheme=args.device_service_scheme,
-            device_service_port=args.device_service_port,
-            device_service_path=args.device_service_path,
-        )
-    except Exception as exc:
-        ptz_controller = UnavailablePTZController(exc)
+    if args.ptz_mode in ("auto", "native"):
+        ptz_controller = NativePTZController(config, speed=args.ptz_speed)
+    else:
+        try:
+            ptz_controller = PTZController(
+                config,
+                device_service_url=args.device_service_url,
+                device_service_scheme=args.device_service_scheme,
+                device_service_port=args.device_service_port,
+                device_service_path=args.device_service_path,
+            )
+        except Exception as exc:
+            ptz_controller = UnavailablePTZController(exc)
 
-    app = CameraLiveApp(rtsp_uri, ptz_controller)
+    app = CameraLiveApp(rtsp_uri, ptz_controller, config, video_source=args.video_source)
     if isinstance(ptz_controller, UnavailablePTZController):
         app.status_label.config(text=f"PTZ unavailable: {ptz_controller.error}")
     app.mainloop()

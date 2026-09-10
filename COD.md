@@ -14,6 +14,50 @@ This document explains how the code in this workspace is organized and how each 
 - Behavior:
   - If only password is present, the scripts default to `admin` username.
 
+## Detection models
+
+The project currently uses three detection model families:
+
+### YOLOX ONNX
+
+Used by `camera_live_gui_lowres_yolo.py`.
+
+- Default model: `models/yolox_s.onnx`
+- Backend: ONNX Runtime
+- Default backend selection: automatic, with CPU fallback
+- Output: object-detection bounding boxes and confidence scores
+- Runtime package: `onnxruntime` for CPU, or `onnxruntime-gpu` for CUDA
+- Model file: stored in the repository under `models/`
+
+### Ultralytics YOLO26 and RT-DETR
+
+Used by `camera_yolo26.py`.
+
+- Default model: `yolo26n.pt`
+- Detect models: `yolo26n.pt`, `yolo26s.pt`, `yolo26m.pt`, `yolo26l.pt`, `yolo26x.pt`
+- Segment models: `yolo26n-seg.pt`, `yolo26s-seg.pt`, `yolo26m-seg.pt`, `yolo26l-seg.pt`, `yolo26x-seg.pt`
+- RT-DETR models: `rtdetr-l.pt`, `rtdetr-x.pt`
+- Backend: Ultralytics with PyTorch
+- Detect output: bounding boxes and confidence scores
+- Segment output: bounding boxes, confidence scores, and masks
+- RT-DETR output: bounding boxes only in this project
+- Weights are downloaded by Ultralytics on first use and are git-ignored
+
+### Roboflow RF-DETR
+
+Used by `camera_rfdetr.py`.
+
+- Default model: `RFDETRSegNano`
+- Detect models: `RFDETRNano`, `RFDETRSmall`, `RFDETRMedium`, `RFDETRLarge`
+- Segment models: `RFDETRSegNano`, `RFDETRSegSmall`, `RFDETRSegMedium`, `RFDETRSegLarge`, `RFDETRSegXLarge`, `RFDETRSeg2XLarge`
+- Backend: Roboflow RF-DETR with PyTorch
+- Detect output: bounding boxes and confidence scores
+- Segment output: bounding boxes, confidence scores, and masks
+- Default confidence threshold: `0.60`
+- Weights are downloaded and cached by the `rfdetr` package on first use
+
+Model selection is available through each viewer's GUI where supported, or through the corresponding `--model` argument. Detection confidence can be set with `--confidence`; the RF-DETR GUI also provides a live threshold slider.
+
 ## `ping_onvif_camera.py`
 
 Purpose:

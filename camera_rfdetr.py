@@ -156,7 +156,7 @@ class RoboflowRfDetrBackend:
 
 
 class RfDetrCameraLiveApp(viewer.CameraLiveApp):
-    def __init__(self, rtsp_uri, ptz_controller, detector_args):
+    def __init__(self, rtsp_uri, ptz_controller, detector_args, config=None, video_source="rtsp"):
         self.detector_args = detector_args
         self.detector = None
         self.detection_enabled = False
@@ -168,7 +168,12 @@ class RfDetrCameraLiveApp(viewer.CameraLiveApp):
         self.latest_inference_ms = 0.0
         self.inference_timestamps = deque()
         self.inference_fps = 0.0
-        super().__init__(rtsp_uri, ptz_controller)
+        super().__init__(
+            rtsp_uri,
+            ptz_controller,
+            config=config,
+            video_source=video_source,
+        )
         self.title(
             f"Camera Live Stream + PTZ + RF-DETR "
             f"({viewer.FRAME_WIDTH}x{viewer.FRAME_HEIGHT})"
@@ -199,10 +204,38 @@ class RfDetrCameraLiveApp(viewer.CameraLiveApp):
         self.model_selector.pack(side="left")
         self.model_selector.bind("<<ComboboxSelected>>", self._on_model_selected)
 
+        tk.Label(controls, text="Threshold").pack(side="left", padx=(12, 4))
+        self.confidence_var = tk.DoubleVar(value=self.detector_args.confidence)
+        self.confidence_value = tk.Label(
+            controls,
+            text=f"{self.detector_args.confidence:.2f}",
+            width=4,
+        )
+        self.confidence_value.pack(side="right", padx=(4, 0))
+        self.confidence_scale = tk.Scale(
+            controls,
+            from_=0.05,
+            to=0.95,
+            resolution=0.05,
+            orient="horizontal",
+            variable=self.confidence_var,
+            showvalue=False,
+            length=110,
+            command=self._on_confidence_changed,
+        )
+        self.confidence_scale.pack(side="right")
+
         self.detector_status = tk.Label(
             controls, text="RF-DETR starting...", anchor="w"
         )
         self.detector_status.pack(side="left", fill="x", expand=True, padx=8)
+
+    def _on_confidence_changed(self, value):
+        confidence = round(float(value), 2)
+        self.detector_args.confidence = confidence
+        self.confidence_value.config(text=f"{confidence:.2f}")
+        if self.detector is not None:
+            self.detector.confidence = confidence
 
     def _start_detector(self):
         if not self.detection_enabled:
@@ -416,12 +449,37 @@ def parse_args():
     parser.add_argument("--device-service-port", type=int, default=8080)
     parser.add_argument("--device-service-path", default="/onvif/device_service")
     parser.add_argument(
+        "--video-source",
+        choices=["rtsp", "browser"],
+        default="rtsp",
+        help="Video source: RTSP/FFmpeg or browser JPEG (default: rtsp)",
+    )
+    parser.add_argument(
+        "--ptz-mode",
+        choices=["native", "onvif"],
+        default="native",
+        help="PTZ protocol: native SV3C CGI or ONVIF (default: native)",
+    )
+    parser.add_argument(
+        "--ptz-speed",
+        type=int,
+        choices=range(1, 13),
+        metavar="1-12",
+        default=12,
+        help="Native SV3C PTZ speed (default: 12)",
+    )
+    parser.add_argument(
         "--model",
         default="RFDETRSegNano",
         help="rfdetr class name (default: RFDETRSegNano)",
     )
     parser.add_argument("--imgsz", type=int, default=640, help="Downscale size before RF-DETR")
-    parser.add_argument("--confidence", type=float, default=0.15)
+    parser.add_argument(
+        "--confidence",
+        type=float,
+        default=0.60,
+        help="Initial detection threshold (default: 0.60)",
+    )
     return parser.parse_args()
 
 
@@ -429,18 +487,27 @@ def main():
     args = parse_args()
     config = viewer.load_camera_config(args.config)
     rtsp_uri = viewer.build_rtsp_uri(config, args.rtsp_path)
-    try:
-        ptz_controller = viewer.PTZController(
-            config,
-            device_service_url=args.device_service_url,
-            device_service_scheme=args.device_service_scheme,
-            device_service_port=args.device_service_port,
-            device_service_path=args.device_service_path,
-        )
-    except Exception as exc:
-        ptz_controller = viewer.UnavailablePTZController(exc)
+    if args.ptz_mode == "native":
+        ptz_controller = viewer.NativePTZController(config, speed=args.ptz_speed)
+    else:
+        try:
+            ptz_controller = viewer.PTZController(
+                config,
+                device_service_url=args.device_service_url,
+                device_service_scheme=args.device_service_scheme,
+                device_service_port=args.device_service_port,
+                device_service_path=args.device_service_path,
+            )
+        except Exception as exc:
+            ptz_controller = viewer.UnavailablePTZController(exc)
 
-    app = RfDetrCameraLiveApp(rtsp_uri, ptz_controller, args)
+    app = RfDetrCameraLiveApp(
+        rtsp_uri,
+        ptz_controller,
+        args,
+        config=config,
+        video_source=args.video_source,
+    )
     if isinstance(ptz_controller, viewer.UnavailablePTZController):
         app.status_label.config(text=f"PTZ unavailable: {ptz_controller.error}")
     app.mainloop()
